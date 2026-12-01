@@ -147,3 +147,28 @@ class TestCpuClusterGate:
         monkeypatch.setenv("GBTEST_SKY_CPU_CONTEXT", "cpu-mine")
         _stub_kubectl(stub_path, contexts=("cpu-mine",))
         assert not kube.cpu_cluster_reachable()
+
+
+class TestVelaClusterGate:
+    """libgbtest.kube.vela_cluster_reachable: the fixed vela1-gb alias."""
+
+    def test_ready_context_that_may_create_pods_passes(self, stub_path):
+        _stub_kubectl(stub_path, contexts=("gb-cpu-east", "vela1-gb"))
+        assert kube.vela_cluster_reachable()
+
+    def test_namespace_that_refuses_pods_is_refused(self, stub_path):
+        # Vela today: MLBatch's granite-build refuses plain pods.
+        _stub_kubectl(stub_path, contexts=("vela1-gb",), cani_rc=1)
+        assert not kube.vela_cluster_reachable()
+        assert "AppWrappers" in kube.vela_skip_reason()
+
+    def test_missing_alias_is_refused(self, stub_path):
+        # A raw `oc login` context alone is not enough: the env pins the alias.
+        _stub_kubectl(stub_path, contexts=("/vela-api:6443/someone@ibm.com",))
+        assert not kube.vela_cluster_reachable()
+        assert "vela1-gb" in kube.vela_skip_reason()
+
+    def test_override_env_var_is_ignored(self, stub_path, monkeypatch):
+        monkeypatch.setenv("GBTEST_SKY_VELA_CONTEXT", "vela-mine")
+        _stub_kubectl(stub_path, contexts=("vela-mine",))
+        assert not kube.vela_cluster_reachable()

@@ -3,8 +3,9 @@
 """Skip gates for build tests that launch into Kubernetes via SkyPilot.
 
 :func:`kind_cluster_reachable` covers the local kind cluster
-(skypilot/kubernetes/local) and :func:`cpu_cluster_reachable` the gb CPU cluster
-(skypilot/kubernetes/gb-cpu-east).
+(skypilot/kubernetes/local), :func:`cpu_cluster_reachable` the gb CPU cluster
+(skypilot/kubernetes/gb-cpu-east), and :func:`vela_cluster_reachable` the Vela
+OpenShift cluster (skypilot/kubernetes/vela1-gb).
 
 The Kubernetes counterpart of the slurm gate (``_slurm_cluster_reachable``) and
 of ``aws_credentials_present``: a kube build test runs only when ``make
@@ -251,4 +252,30 @@ def cpu_skip_reason() -> str:
         f"CPU cluster context '{CPU_CONTEXT}' not reachable, or it may not create "
         "pods (network/VPN, expired login, or alias not created; see "
         "environments/skypilot/kubernetes/gb-cpu-east in the gb-test space)"
+    )
+
+
+#: Context alias skypilot/kubernetes/vela1-gb pins, set up like gb-cpu-east's but
+#: with the granite-build namespace (the command is in the env file's header).
+VELA_CONTEXT = "vela1-gb"
+
+
+def vela_cluster_reachable() -> bool:
+    """True when the ``vela1-gb`` context answers and may create pods there.
+
+    granite-build is an MLBatch namespace that refuses plain pods, so this is
+    expected to be False (and the Vela tests to skip) until that is resolved.
+    """
+    kubectl = shutil.which("kubectl")
+    if kubectl is None:
+        return False
+    return _probe_remote(kubectl, VELA_CONTEXT)
+
+
+def vela_skip_reason() -> str:
+    """Skip message naming what the Vela gate wanted."""
+    return (
+        f"Vela context '{VELA_CONTEXT}' not reachable, or it may not create pods "
+        "(expected on Vela today: granite-build only admits AppWrappers and "
+        "PyTorchJobs; otherwise network/VPN, expired login, or alias not created)"
     )

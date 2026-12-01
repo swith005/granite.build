@@ -210,6 +210,98 @@ class TestSkyKubeLocalEnvironmentYaml:
             assert pull["config"]["cache_path"].startswith("/shared/")
 
 
+class TestSkyKubeVelaEnvironmentYaml:
+    """Validate configurations/assets/environments/skypilot/kubernetes/vela1-gb/environment.yaml."""
+
+    ENV_PATH = (
+        ASSETS_DIR
+        / "environments"
+        / "skypilot"
+        / "kubernetes"
+        / "vela1-gb"
+        / "environment.yaml"
+    )
+
+    def _load(self):
+        with open(self.ENV_PATH) as f:
+            return yaml.safe_load(f)
+
+    def _context_config(self):
+        kube = self._load()["config"]["cloud_config"]["kubernetes"]
+        return kube["context_configs"]["vela1-gb"]
+
+    def test_is_a_kubernetes_subtype(self):
+        data = self._load()
+        assert data["type"] == "Skypilot"
+        assert data["subtype"] == "kubernetes"
+        assert data["config"]["default_cloud"] == "kubernetes"
+
+    def test_pins_the_gb_vela_alias(self):
+        """A fixed alias: the context `oc login` creates is named after the user."""
+        kube = self._load()["config"]["cloud_config"]["kubernetes"]
+        assert kube["allowed_contexts"] == ["vela1-gb"]
+
+    def test_namespace_is_pinned_per_context(self):
+        """Not left to whatever namespace the user's kubeconfig context carries."""
+        assert self._context_config()["namespace"] == "granite-build"
+
+    def test_shared_volume_is_scoped_to_the_vela_context(self):
+        """Per-context pod_config, so it can never replace a user's global one."""
+        kube = self._load()["config"]["cloud_config"]["kubernetes"]
+        assert "pod_config" not in kube
+        spec = self._context_config()["pod_config"]["spec"]
+        claims = [v["persistentVolumeClaim"]["claimName"] for v in spec["volumes"]]
+        (container,) = spec["containers"]
+        (mount,) = container["volumeMounts"]
+        assert container["name"] == "ray-node"
+        # The gb chart's RWX claim (k8s/chart/templates/pvc-afm-read-write.yaml),
+        # shared with real gb jobs, so /shared is only a dedicated subPath.
+        assert claims == ["gb-afm-read-write"]
+        assert mount["mountPath"] == "/shared"
+        assert mount["subPath"] == "gb-skypilot"
+
+    def test_pods_run_as_root_through_the_gdr_account(self):
+        """SkyPilot's apt-get bootstrap needs root; gdr is the gb steps' account."""
+        ctx = self._context_config()
+        assert ctx["remote_identity"] == "gdr"
+        assert ctx["pod_config"]["spec"]["securityContext"]["runAsUser"] == 0
+
+    @pytest.mark.parametrize("step", ["hfpull", "hfpush"])
+    def test_hf_steps_avoid_the_default_skypilot_image(self, step):
+        """RHACS rejects SkyPilot's default pod image; the hf steps need pip."""
+        launcher = self._load()["config"]["steps"][step]["launcher_config"]
+        assert launcher["image_id"].startswith("docker:")
+        assert "python:" in launcher["image_id"]
+
+    def test_cleanup_vm_avoids_the_default_skypilot_image(self):
+        """The td- cleanup is not a step, so it needs its own image setting."""
+        data = self._load()
+        hf_image = data["config"]["steps"]["hfpull"]["launcher_config"]["image_id"]
+        assert data["config"]["cleanup_image_id"] == hf_image
+
+    def test_no_kind_only_settings(self):
+        """No preloaded-image pull policy and no laptop-sized hf step memory."""
+        data = self._load()
+        (container,) = self._context_config()["pod_config"]["spec"]["containers"]
+        assert "imagePullPolicy" not in container
+        for step in ("hfpull", "hfpush"):
+            launcher = data["config"]["steps"][step]["launcher_config"]
+            assert "resources" not in launcher
+
+    def test_shared_workdir_and_hf_cache_live_on_the_volume(self):
+        data = self._load()
+        assert data["config"]["shared_workdir"] == "/shared"
+        hf = [s for s in data["assetstores"] if s["store_uri"].endswith("/hf")]
+        assert len(hf) == 1
+        for pull in hf[0]["pull"]:
+            assert not pull["config"].get("inline")
+            assert pull["config"]["cache_path"].startswith("/shared/")
+
+    def test_idle_window_outlasts_the_default_poll_interval(self):
+        """Autodown must not delete a pod before the 300s default poll sees it."""
+        assert self._load()["config"]["idle_minutes_to_autostop"] * 60 > 300
+
+
 class TestSkypilotManagedEnvironmentYaml:
     """Validate configurations/assets/environments/skypilot-managed/kubernetes/environment.yaml."""
 
