@@ -2,13 +2,16 @@
 # granite-build, with shared storage. The remote counterpart of
 # skypilot/kubernetes/local: same shared-volume model, same build fixtures.
 #
-# DRAFT (issue 691): not yet run against Vela, and it cannot launch there yet:
-# granite-build is an MLBatch namespace, where users and the gb service account
-# may create AppWrappers and PyTorchJobs but not plain pods, and SkyPilot creates
-# plain pods (and needs `kubectl exec` into them, which users lack there). How to
-# bridge that is an open team decision. Everything else below carries over what
-# was validated on the gb CPU cluster (also OpenShift), where the command-step
-# 1step runner and cancellation tests pass.
+# DRAFT (issue 691): not yet run end to end on Vela. granite-build is an MLBatch
+# namespace: Kueue admits only AppWrappers and PyTorchJobs there, never plain
+# pods. So each SkyPilot pod is launched as the one component of an AppWrapper
+# in the namespace's default-queue (the granite.build/appwrapper-queue annotation
+# below; gbserver's sky_patches plugin does the wrapping, see
+# src/gbserver/utils/sky_appwrapper.py). SkyPilot also runs commands in its pods
+# with `kubectl exec`, which users lack there, so it has to reach the cluster
+# with an account that may exec (still to be wired in, through kube_configs).
+# Everything else carries over what was validated on the gb CPU cluster (also
+# OpenShift), where the command-step 1step runner and cancellation tests pass.
 #
 # One-time setup per user:
 #   1. Log in. OpenShift names the context it creates after you, so a shared env
@@ -35,8 +38,8 @@
 # Pods run as root: OpenShift assigns an arbitrary non-root UID, but SkyPilot's
 # pod startup installs missing packages with apt-get. The gdr service account is
 # the one gb steps already run as here (k8s.service_account_name in the gb step
-# chart) and has its own SCC; whether that SCC admits runAsUser 0 on Vela is
-# still to be confirmed (it does on the CPU cluster, via anyuid). gdr cannot
+# chart); its own SCC admits runAsUser 0 on Vela (anyuid does on the CPU
+# cluster), checked with an AppWrapper-launched pod. gdr cannot
 # delete pods or services, so SkyPilot's in-pod autodown fails as gdr: gbserver
 # downs its own clusters with the launching user's credentials, but a pod
 # orphaned by a crashed gbserver needs a manual `sky down`.
@@ -84,6 +87,13 @@ config:
           # Pods use this existing service account; SkyPilot creates none of its own.
           remote_identity: gdr
           pod_config:
+            metadata:
+              annotations:
+                # Launch each pod inside an AppWrapper in this Kueue LocalQueue
+                # (see the header). AppWrapper settings can be added here too, as
+                # workload.codeflare.dev.appwrapper/* annotations; they move from
+                # the pod to its AppWrapper. Controller retries are off by default.
+                granite.build/appwrapper-queue: default-queue
             spec:
               securityContext:
                 runAsUser: 0

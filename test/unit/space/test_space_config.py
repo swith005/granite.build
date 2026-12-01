@@ -266,6 +266,13 @@ class TestSkyKubeVelaEnvironmentYaml:
         assert ctx["remote_identity"] == "gdr"
         assert ctx["pod_config"]["spec"]["securityContext"]["runAsUser"] == 0
 
+    def test_pods_launch_inside_appwrappers(self):
+        """granite-build admits only AppWrappers (and PyTorchJobs), not plain pods."""
+        from gbserver.utils.sky_appwrapper import QUEUE_ANNOTATION
+
+        meta = self._context_config()["pod_config"]["metadata"]
+        assert meta["annotations"][QUEUE_ANNOTATION] == "default-queue"
+
     @pytest.mark.parametrize("step", ["hfpull", "hfpush"])
     def test_hf_steps_avoid_the_default_skypilot_image(self, step):
         """RHACS rejects SkyPilot's default pod image; the hf steps need pip."""

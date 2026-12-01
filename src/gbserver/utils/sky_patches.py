@@ -740,6 +740,30 @@ def apply() -> None:
     _patch_aws_host_image()
     _patch_misc()
     _patch_for_kube_configs()
+    _patch_appwrapper()
+
+
+def _patch_appwrapper() -> None:
+    """Wrap opted-in Kubernetes pods in AppWrappers (see ``sky_appwrapper``).
+
+    Logged rather than raised, like ``_patch_for_kube_configs``: only
+    environments that opt in need it, and without it their pods are created
+    plain, which such a cluster refuses with its own error.
+    """
+    try:
+        from gbserver.utils import (  # pylint: disable=import-outside-toplevel
+            sky_appwrapper,
+        )
+
+        sky_appwrapper.apply()
+    except Exception as e:  # pylint: disable=broad-exception-caught
+        logger.error(
+            "sky_patches: the AppWrapper patch failed, so environments that set "
+            "%s will launch plain pods: %s: %s",
+            "granite.build/appwrapper-queue",
+            type(e).__name__,
+            e,
+        )
 
 
 def ensure_plugin_config(gb_home: str) -> None:
