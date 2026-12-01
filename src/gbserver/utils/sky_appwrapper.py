@@ -18,16 +18,22 @@ had created it. Without the annotation nothing changes.
 
 * **Create** (``_create_namespaced_pod_with_retries``): create the AppWrapper and
   wait, bounded by ``kubernetes.kueue.admission_timeout``, until its pod exists.
-  An AppWrapper left from an earlier, interrupted launch is adopted.
+  A queued AppWrapper left from an earlier, interrupted launch is adopted; a
+  finished or deleting one is replaced.
 * **Terminate** (``terminate_instances``) and the post-teardown backstop
   (``cleanup_cluster_resources``): delete the cluster's AppWrappers, found by the
   ``skypilot-cluster-name`` label, so a queued one can't start later.
-* **Status** (``query_instances``): a cluster whose AppWrapper is still queued has
-  no pods yet; report it as INIT rather than as gone, which would tear it down.
+* **Status** (``query_instances``): a cluster whose AppWrapper has never been
+  admitted has no pods yet; report it as INIT rather than as gone, which would
+  tear it down. One whose pods were deployed and are gone (failed, or preempted
+  and requeued) is left to SkyPilot to mark terminated, which then deletes it.
 
-Services are SkyPilot's own (users may create them there); only pods are wrapped.
-The AppWrapper is a stopgap on its way out, so it is kept to this module: a
-replacement (a Kueue-managed batch Job, say) swaps the three hooks here.
+Single-node clusters only: each pod has its own AppWrapper, so a multi-node
+cluster's pods would be admitted one by one (no gang admission), and a launch
+with workers is refused. Services are SkyPilot's own (users may create them
+there); only pods are wrapped. The AppWrapper is a stopgap on its way out, so it
+is kept to this module: a replacement (a Kueue-managed batch Job, say) swaps the
+hooks here.
 
 Calls SkyPilot's ``sky.provision.kubernetes.instance`` internals (pinned by
 ``sky_patches``). Contains excerpts of SkyPilot
@@ -39,6 +45,7 @@ import copy
 import functools
 import logging
 import sys
+import threading
 import time
 from typing import Any, Callable, Dict, List, Optional
 
@@ -57,12 +64,18 @@ VERSION = "v1beta2"
 PLURAL = "appwrappers"
 # Pod annotations with this prefix configure the AppWrapper, so they move to it.
 AW_ANNOTATION_PREFIX = "workload.codeflare.dev.appwrapper/"
-# The controller retries a failed AppWrapper by default; SkyPilot does its own
-# retries (and gb its own), so a failure surfaces at once.
-_DEFAULT_AW_ANNOTATIONS = {f"{AW_ANNOTATION_PREFIX}retryLimit": "0"}
+_DEFAULT_AW_ANNOTATIONS = {
+    # The controller retries a failed AppWrapper by default; SkyPilot does its
+    # own retries (and gb its own), so a failure surfaces at once.
+    f"{AW_ANNOTATION_PREFIX}retryLimit": "0",
+    # Time from admission for the pod to be running before the controller counts
+    # it unhealthy (its default is 5m), which with no retries fails the
+    # AppWrapper and deletes the pod. A large image pull can outlast 5m.
+    f"{AW_ANNOTATION_PREFIX}warmupGracePeriodDuration": "30m",
+}
 _KUEUE_QUEUE_LABEL = "kueue.x-k8s.io/queue-name"
 # Pod-level Kueue settings SkyPilot adds when kubernetes.kueue is configured.
-# Kueue admits the AppWrapper as a whole, so they are dropped from its pod.
+# Kueue admits the AppWrapper instead, so they are dropped from its pod.
 _KUEUE_POD_LABELS = (_KUEUE_QUEUE_LABEL, "kueue.x-k8s.io/pod-group-name")
 _KUEUE_POD_ANNOTATIONS = ("kueue.x-k8s.io/pod-group-total-count",)
 _KUEUE_GATE_PREFIX = "kueue.x-k8s.io/"
@@ -73,8 +86,30 @@ CLUSTER_LABEL = "skypilot-cluster-name"
 
 # Phases after which an AppWrapper never creates (or recreates) pods.
 _FINAL_PHASES = ("Succeeded", "Failed")
+# Phases of an AppWrapper waiting for (re)admission.
+_QUEUED_PHASES = ("", "Suspended")
 _POLL_INTERVAL_S = 5
 _LOG_EVERY_S = 60
+# Bounds each API call, like upstream's pod polls, so a half-open connection
+# cannot stall a wait forever.
+_REQUEST_TIMEOUT = (
+    kube_instance._POD_POLL_REQUEST_TIMEOUT
+)  # pylint: disable=protected-access
+# How long a run of transient API errors may last during a wait.
+_TRANSIENT_GRACE_S = 300
+# How long to wait for a deleted AppWrapper (its finalizer) before recreating it.
+_REPLACE_TIMEOUT_S = 300
+
+# kubernetes.kueue.admission_timeout as SkyPilot resolved it for each launch
+# (task config overrides and workspace scope included), keyed by
+# cluster_name_on_cloud. Set by the _create_pods hook; the pod-create hook,
+# which only sees the pod, reads it.
+_admission_timeouts: Dict[str, Optional[int]] = {}
+_admission_lock = threading.Lock()
+
+
+class AppWrapperUnsupported(kube_config.KubernetesError):
+    """The launch needs something per-pod AppWrappers can't give it."""
 
 
 def queue_of(pod_spec: Dict[str, Any]) -> Optional[str]:
@@ -105,16 +140,17 @@ def build_appwrapper(pod_spec: Dict[str, Any], queue: str) -> Dict[str, Any]:
     aw_annotations = dict(_DEFAULT_AW_ANNOTATIONS)
     for key in [k for k in pod_annotations if k.startswith(AW_ANNOTATION_PREFIX)]:
         aw_annotations[key] = str(pod_annotations.pop(key))
-    gates = [
-        g
-        for g in (pod.get("spec") or {}).get("schedulingGates") or []
-        if not str(g.get("name", "")).startswith(_KUEUE_GATE_PREFIX)
-    ]
-    if "spec" in pod and "schedulingGates" in pod["spec"]:
+    spec = pod.get("spec") or {}
+    if "schedulingGates" in spec:
+        gates = [
+            g
+            for g in spec["schedulingGates"] or []
+            if not str(g.get("name", "")).startswith(_KUEUE_GATE_PREFIX)
+        ]
         if gates:
-            pod["spec"]["schedulingGates"] = gates
+            spec["schedulingGates"] = gates
         else:
-            del pod["spec"]["schedulingGates"]
+            del spec["schedulingGates"]
     meta["labels"] = labels
     meta["annotations"] = pod_annotations
     # The controller sets the pod's namespace from the AppWrapper's.
@@ -140,15 +176,37 @@ def _api(context: Optional[str]) -> Any:
     return kube_adaptor.custom_objects_api(context)
 
 
+def _status(e: Exception) -> Optional[int]:
+    return getattr(e, "status", None)
+
+
 def _absent(e: Exception) -> bool:
     """A 404: the AppWrapper (or, on clusters without it, the CRD) is not there."""
-    return getattr(e, "status", None) == 404
+    return _status(e) == 404
 
 
-def _admission_timeout(context: Optional[str]) -> int:
+def _transient(e: Exception) -> bool:
+    """A failure worth retrying: transport, throttling or a server error."""
+    if isinstance(e, kube_adaptor.urllib3_http_error()):
+        return True
+    status = _status(e)
+    return isinstance(e, kube_adaptor.api_exception()) and (
+        status == 0 or status == 429 or (status or 0) >= 500
+    )
+
+
+def _api_errors() -> tuple:
+    return (kube_adaptor.api_exception(), kube_adaptor.urllib3_http_error())
+
+
+def _admission_timeout(context: Optional[str], cluster_name_on_cloud: str) -> int:
+    with _admission_lock:
+        resolved = _admission_timeouts.get(cluster_name_on_cloud)
+    if resolved is not None:
+        return int(resolved)
     # pylint: disable=protected-access
     return skypilot_config.get_effective_region_config(
-        cloud="kubernetes",
+        cloud="ssh" if (context or "").startswith("ssh-") else "kubernetes",
         region=context,
         keys=("kueue", "admission_timeout"),
         default_value=kube_instance._QUEUE_ADMISSION_TIMEOUT_SECONDS,
@@ -157,6 +215,26 @@ def _admission_timeout(context: Optional[str]) -> int:
 
 def _phase(aw: Dict[str, Any]) -> str:
     return str((aw.get("status") or {}).get("phase") or "")
+
+
+def _deleting(aw: Dict[str, Any]) -> bool:
+    return bool((aw.get("metadata") or {}).get("deletionTimestamp"))
+
+
+def never_deployed(aw: Dict[str, Any]) -> bool:
+    """Waiting for its first admission: no pod has ever been created for it.
+
+    A preempted AppWrapper goes back to Suspended too, but keeps its
+    ResourcesDeployed condition (set False) and may count a reset.
+    """
+    status = aw.get("status") or {}
+    conditions = status.get("conditions") or []
+    return (
+        not _deleting(aw)
+        and _phase(aw) in _QUEUED_PHASES
+        and not status.get("resettingCount")
+        and not any(c.get("type") == "ResourcesDeployed" for c in conditions)
+    )
 
 
 def _failure_message(aw: Dict[str, Any]) -> str:
@@ -179,18 +257,106 @@ def create_pod_in_appwrapper(
             its pod appeared, or Kueue did not admit it within
             ``kubernetes.kueue.admission_timeout`` (-1 waits indefinitely).
     """
+    labels = (pod_spec.get("metadata") or {}).get("labels") or {}
     body = build_appwrapper(pod_spec, queue)
     name = body["metadata"]["name"]
+    cluster = labels.get(CLUSTER_LABEL, name)
+    _create_or_adopt(namespace, context, body)
+    return _wait_for_pod(namespace, context, name, _admission_timeout(context, cluster))
+
+
+def _create_or_adopt(
+    namespace: str, context: Optional[str], body: Dict[str, Any]
+) -> None:
+    """Create the AppWrapper; adopt a queued or running one of the same name.
+
+    One that is finished or being deleted (left by a teardown that is still
+    clearing, or one that failed with no cleanup) is replaced.
+    """
+    name = body["metadata"]["name"]
     api = _api(context)
+    for _ in range(2):
+        try:
+            api.create_namespaced_custom_object(
+                GROUP,
+                VERSION,
+                namespace,
+                PLURAL,
+                body,
+                _request_timeout=_REQUEST_TIMEOUT,
+            )
+            logger.info(
+                "Created AppWrapper %s in queue %s.",
+                name,
+                body["metadata"]["labels"][_KUEUE_QUEUE_LABEL],
+            )
+            return
+        except kube_adaptor.api_exception() as e:
+            if _status(e) != 409:
+                raise
+        try:
+            existing = api.get_namespaced_custom_object(
+                GROUP,
+                VERSION,
+                namespace,
+                PLURAL,
+                name,
+                _request_timeout=_REQUEST_TIMEOUT,
+            )
+        except kube_adaptor.api_exception() as e:
+            if not _absent(e):
+                raise
+            continue  # Gone between the two calls: create it.
+        if not _deleting(existing) and _phase(existing) not in _FINAL_PHASES:
+            # Left from an interrupted launch of the same cluster: wait for it.
+            logger.info("AppWrapper %s already exists; waiting for its pod.", name)
+            return
+        logger.info(
+            "Replacing AppWrapper %s (%s).",
+            name,
+            "being deleted" if _deleting(existing) else _phase(existing),
+        )
+        if not _deleting(existing):
+            _delete(api, namespace, name)
+        _wait_gone(api, namespace, name)
+    raise kube_config.KubernetesError(
+        f"AppWrapper {name} kept reappearing while being replaced."
+    )
+
+
+def _delete(api: Any, namespace: str, name: str) -> None:
     try:
-        api.create_namespaced_custom_object(GROUP, VERSION, namespace, PLURAL, body)
-        logger.info("Created AppWrapper %s in queue %s.", name, queue)
+        api.delete_namespaced_custom_object(
+            GROUP, VERSION, namespace, PLURAL, name, _request_timeout=_REQUEST_TIMEOUT
+        )
     except kube_adaptor.api_exception() as e:
-        if getattr(e, "status", None) != 409:
+        if not _absent(e):
             raise
-        # Left from an interrupted launch of the same cluster: wait for it.
-        logger.info("AppWrapper %s already exists; waiting for its pod.", name)
-    return _wait_for_pod(namespace, context, name, _admission_timeout(context))
+
+
+def _wait_gone(api: Any, namespace: str, name: str) -> None:
+    deadline = time.time() + _REPLACE_TIMEOUT_S
+    while time.time() < deadline:
+        try:
+            api.get_namespaced_custom_object(
+                GROUP,
+                VERSION,
+                namespace,
+                PLURAL,
+                name,
+                _request_timeout=_REQUEST_TIMEOUT,
+            )
+        except _api_errors() as e:
+            if _absent(e):
+                return
+            if not _transient(e):
+                raise
+        time.sleep(_POLL_INTERVAL_S)
+    raise kube_config.KubernetesError(
+        f"AppWrapper {name} was still being deleted after {_REPLACE_TIMEOUT_S}s, "
+        "so it could not be replaced. Check its finalizers "
+        "(`kubectl get appwrapper -o yaml`)."
+    )
 
 
 def _wait_for_pod(
@@ -199,32 +365,9 @@ def _wait_for_pod(
     core = kube_adaptor.core_api(context)
     api = _api(context)
     start = last_log = time.time()
+    errors_since: Optional[float] = None
+    phase = ""
     while True:
-        try:
-            return core.read_namespaced_pod(name, namespace)
-        except kube_adaptor.api_exception() as e:
-            if not _absent(e):
-                raise
-        try:
-            aw = api.get_namespaced_custom_object(
-                GROUP, VERSION, namespace, PLURAL, name
-            )
-        except kube_adaptor.api_exception() as e:
-            if not _absent(e):
-                raise
-            raise kube_config.KubernetesError(
-                f"AppWrapper {name} was deleted before its pod was created."
-            ) from e
-        phase = _phase(aw)
-        if (aw.get("metadata") or {}).get("deletionTimestamp"):
-            raise kube_config.KubernetesError(
-                f"AppWrapper {name} is being deleted; its pod will not start."
-            )
-        if phase in _FINAL_PHASES:
-            raise kube_config.KubernetesError(
-                f"AppWrapper {name} is {phase} before its pod was created: "
-                f"{_failure_message(aw)}"
-            )
         now = time.time()
         if 0 <= timeout < now - start:
             raise kube_config.KubernetesError(
@@ -232,6 +375,53 @@ def _wait_for_pod(
                 f"(phase {phase or 'unset'}). Check its queue and quota "
                 "(`kubectl describe appwrapper`, `kubectl get workloads`), or "
                 "raise kubernetes.kueue.admission_timeout."
+            )
+        try:
+            try:
+                return core.read_namespaced_pod(
+                    name, namespace, _request_timeout=_REQUEST_TIMEOUT
+                )
+            except kube_adaptor.api_exception() as e:
+                if not _absent(e):
+                    raise
+            try:
+                aw = api.get_namespaced_custom_object(
+                    GROUP,
+                    VERSION,
+                    namespace,
+                    PLURAL,
+                    name,
+                    _request_timeout=_REQUEST_TIMEOUT,
+                )
+            except kube_adaptor.api_exception() as e:
+                if not _absent(e):
+                    raise
+                raise kube_config.KubernetesError(
+                    f"AppWrapper {name} was deleted before its pod was created."
+                ) from e
+        except _api_errors() as e:
+            if not _transient(e):
+                raise
+            # A missed poll, as in upstream's pod waits; only a long run fails.
+            errors_since = errors_since or now
+            if now - errors_since >= _TRANSIENT_GRACE_S:
+                raise kube_config.KubernetesError(
+                    f"Lost the Kubernetes API while waiting for AppWrapper {name}: "
+                    f"{type(e).__name__}: {e}"
+                ) from e
+            logger.debug("Transient error polling AppWrapper %s: %s", name, e)
+            time.sleep(_POLL_INTERVAL_S)
+            continue
+        errors_since = None
+        phase = _phase(aw)
+        if _deleting(aw):
+            raise kube_config.KubernetesError(
+                f"AppWrapper {name} is being deleted; its pod will not start."
+            )
+        if phase in _FINAL_PHASES:
+            raise kube_config.KubernetesError(
+                f"AppWrapper {name} is {phase} before its pod was created: "
+                f"{_failure_message(aw)}"
             )
         if now - last_log >= _LOG_EVERY_S:
             logger.info(
@@ -255,11 +445,12 @@ def list_cluster_appwrappers(
             namespace,
             PLURAL,
             label_selector=f"{CLUSTER_LABEL}={cluster_name_on_cloud}",
+            _request_timeout=_REQUEST_TIMEOUT,
         )
     except kube_adaptor.api_exception() as e:
         # 404: no AppWrapper CRD (kind, most clusters). 403: not ours to see,
         # so none of ours either. Neither is an AppWrapper cluster.
-        if getattr(e, "status", None) in (403, 404):
+        if _status(e) in (403, 404):
             return []
         raise
     return list(result.get("items") or [])
@@ -272,19 +463,13 @@ def delete_cluster_appwrappers(
     worker_only: bool = False,
 ) -> None:
     """Delete the cluster's AppWrappers (and so their pods)."""
+    api = _api(context)
     for aw in list_cluster_appwrappers(namespace, context, cluster_name_on_cloud):
         meta = aw.get("metadata") or {}
         if worker_only and (meta.get("labels") or {}).get("ray-node-type") == "head":
             continue
-        name = meta.get("name")
-        try:
-            _api(context).delete_namespaced_custom_object(
-                GROUP, VERSION, namespace, PLURAL, name
-            )
-            logger.info("Deleted AppWrapper %s.", name)
-        except kube_adaptor.api_exception() as e:
-            if not _absent(e):
-                raise
+        _delete(api, namespace, meta.get("name"))
+        logger.info("Deleted AppWrapper %s.", meta.get("name"))
 
 
 def _provider_scope(provider_config: Dict[str, Any]) -> tuple:
@@ -295,6 +480,30 @@ def _provider_scope(provider_config: Dict[str, Any]) -> tuple:
         kubernetes_utils.get_namespace_from_config(provider_config),
         kubernetes_utils.get_control_context_from_config(provider_config),
     )
+
+
+def _wrap_create_pods(orig: Callable) -> Callable:
+    @functools.wraps(orig)
+    def _create_pods(
+        region: str, cluster_name: str, cluster_name_on_cloud: str, config: Any
+    ) -> Any:
+        if config.count > 1 and queue_of(config.node_config or {}):
+            # Refused before any AppWrapper exists, so nothing is left queued.
+            raise AppWrapperUnsupported(
+                f"{QUEUE_ANNOTATION} launches single-node clusters only: each pod "
+                "gets its own AppWrapper, so a multi-node cluster's pods would be "
+                f"admitted one at a time. Use num_nodes: 1 (got {config.count})."
+            )
+        timeout = (config.provider_config or {}).get("queue_admission_timeout")
+        with _admission_lock:
+            _admission_timeouts[cluster_name_on_cloud] = timeout
+        try:
+            return orig(region, cluster_name, cluster_name_on_cloud, config)
+        finally:
+            with _admission_lock:
+                _admission_timeouts.pop(cluster_name_on_cloud, None)
+
+    return _create_pods
 
 
 def _wrap_create(orig: Callable) -> Callable:
@@ -319,7 +528,8 @@ def _wrap_terminate(orig: Callable) -> Callable:
     ) -> None:
         namespace, context = _provider_scope(provider_config)
         # First, so the controller doesn't count the pods' deletion as a failure
-        # to act on, and a queued AppWrapper never starts.
+        # to act on, and a queued AppWrapper never starts. Errors propagate, as
+        # upstream's own pod listing's do: a leaked AppWrapper holds quota.
         delete_cluster_appwrappers(
             namespace, context, cluster_name_on_cloud, worker_only=worker_only
         )
@@ -362,19 +572,29 @@ def _wrap_query(orig: Callable) -> Callable:
         )
         if provider_config is None or any(s is not None for s, _ in statuses.values()):
             return statuses
-        # No live pod. If an AppWrapper still waits for admission, the cluster
-        # is starting, not gone.
+        # No live pod. If an AppWrapper still waits for its first admission, the
+        # cluster is starting, not gone.
         namespace, context = _provider_scope(provider_config)
-        for aw in list_cluster_appwrappers(namespace, context, cluster_name_on_cloud):
-            meta = aw.get("metadata") or {}
-            phase = _phase(aw)
-            if meta.get("deletionTimestamp") or phase in _FINAL_PHASES:
-                continue
-            statuses[meta["name"]] = (
-                status_lib.ClusterStatus.INIT,
-                f"AppWrapper {meta['name']} waiting for queue admission "
-                f"(phase {phase or 'unset'})",
+        try:
+            appwrappers = list_cluster_appwrappers(
+                namespace, context, cluster_name_on_cloud
             )
+        except Exception as e:  # pylint: disable=broad-exception-caught
+            # Best effort: this runs for every Kubernetes cluster with no live
+            # pod, most of which have no AppWrappers; never fail its status.
+            logger.warning(
+                "Could not list AppWrappers for cluster %s: %s",
+                cluster_name_on_cloud,
+                e,
+            )
+            return statuses
+        for aw in appwrappers:
+            if never_deployed(aw):
+                name = aw["metadata"]["name"]
+                statuses[name] = (
+                    status_lib.ClusterStatus.INIT,
+                    f"AppWrapper {name} waiting for queue admission",
+                )
         return statuses
 
     return query_instances
@@ -397,6 +617,7 @@ def _rebind(name: str, wrap: Callable[[Callable], Callable]) -> None:
 
 def apply() -> None:
     """Install the hooks; a no-op for pods without the queue annotation."""
+    _rebind("_create_pods", _wrap_create_pods)
     _rebind("_create_namespaced_pod_with_retries", _wrap_create)
     _rebind("terminate_instances", _wrap_terminate)
     _rebind("cleanup_cluster_resources", _wrap_cleanup)

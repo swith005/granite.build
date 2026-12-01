@@ -65,24 +65,42 @@ class _FakeApi:
         self.delete_error = None
         self._pod_after = pod_after  # polls before the pod appears
         self._create_status = create_status
+        self.read_errors = []  # raised, in order, by read_namespaced_pod
+        self.gone_after = None  # gets of a deleting AppWrapper before it's gone
 
     # CustomObjectsApi
-    def create_namespaced_custom_object(self, group, version, ns, plural, body):
+    def create_namespaced_custom_object(self, group, version, ns, plural, body, **_kw):
         assert (group, version, plural) == (aw.GROUP, aw.VERSION, aw.PLURAL)
+        assert "_request_timeout" in _kw
         if self._create_status:
             raise ApiException(status=self._create_status)
+        if body["metadata"]["name"] in self.appwrappers:
+            raise ApiException(status=409)
         self.created.append((ns, body))
         self.appwrappers[body["metadata"]["name"]] = {
             "metadata": body["metadata"],
             "status": {"phase": "Suspended"},
         }
 
-    def get_namespaced_custom_object(self, group, version, ns, plural, name):
-        if name not in self.appwrappers:
+    def get_namespaced_custom_object(self, group, version, ns, plural, name, **_kw):
+        assert "_request_timeout" in _kw
+        found = self.appwrappers.get(name)
+        if found is not None and found["metadata"].get("deletionTimestamp"):
+            # A deleting AppWrapper disappears after `gone_after` more gets.
+            if self.gone_after is not None:
+                if self.gone_after == 0:
+                    del self.appwrappers[name]
+                    found = None
+                else:
+                    self.gone_after -= 1
+        if found is None:
             raise ApiException(status=404)
-        return self.appwrappers[name]
+        return found
 
-    def list_namespaced_custom_object(self, group, version, ns, plural, label_selector):
+    def list_namespaced_custom_object(
+        self, group, version, ns, plural, label_selector, **_kw
+    ):
+        assert "_request_timeout" in _kw
         if self.list_error:
             raise ApiException(status=self.list_error)
         key, value = label_selector.split("=")
@@ -94,13 +112,20 @@ class _FakeApi:
             ]
         }
 
-    def delete_namespaced_custom_object(self, group, version, ns, plural, name):
+    def delete_namespaced_custom_object(self, group, version, ns, plural, name, **_kw):
+        assert "_request_timeout" in _kw
         if self.delete_error:
             raise ApiException(status=self.delete_error)
         self.deleted.append(name)
+        if name in self.appwrappers:
+            self.appwrappers[name]["metadata"]["deletionTimestamp"] = "now"
+            self.gone_after = 0 if self.gone_after is None else self.gone_after
 
     # CoreV1Api
-    def read_namespaced_pod(self, name, namespace):
+    def read_namespaced_pod(self, name, namespace, **_kw):
+        assert "_request_timeout" in _kw
+        if self.read_errors:
+            raise self.read_errors.pop(0)
         if self._pod_after > 0:
             self._pod_after -= 1
             raise ApiException(status=404)
@@ -112,7 +137,7 @@ def api(monkeypatch):
     fake = _FakeApi()
     monkeypatch.setattr(aw.kube_adaptor, "custom_objects_api", lambda _ctx=None: fake)
     monkeypatch.setattr(aw.kube_adaptor, "core_api", lambda _ctx=None: fake)
-    monkeypatch.setattr(aw, "_admission_timeout", lambda _ctx: 3600)
+    monkeypatch.setattr(aw, "_admission_timeout", lambda _ctx, _cluster: 3600)
     monkeypatch.setattr(aw.time, "sleep", lambda _s: None)
     monkeypatch.setattr(aw, "_provider_scope", lambda _cfg: (NS, "vela1-gb"))
     return fake
@@ -144,10 +169,13 @@ class TestBuildAppWrapper:
         assert "namespace" not in pod["metadata"]
         assert pod["metadata"]["labels"]["component"] == f"{CLUSTER}-head"
 
-    def test_controller_retries_are_off_by_default(self):
+    def test_controller_defaults(self):
+        """No controller retries, and a warmup long enough for a big image pull."""
         body = aw.build_appwrapper(_pod_spec(), "q")
-        annotations = body["metadata"]["annotations"]
-        assert annotations == {"workload.codeflare.dev.appwrapper/retryLimit": "0"}
+        assert body["metadata"]["annotations"] == {
+            "workload.codeflare.dev.appwrapper/retryLimit": "0",
+            "workload.codeflare.dev.appwrapper/warmupGracePeriodDuration": "30m",
+        }
 
     def test_appwrapper_annotations_move_off_the_pod(self):
         spec = _pod_spec()
@@ -220,11 +248,38 @@ class TestCreate:
         assert ns == NS and body["kind"] == "AppWrapper"
 
     def test_an_existing_appwrapper_is_adopted(self, api):
-        api._create_status = 409
         api.appwrappers[f"{CLUSTER}-head"] = _appwrapper(f"{CLUSTER}-head")
         api._pod_after = 1
         pod = aw.create_pod_in_appwrapper(NS, _pod_spec(), "ctx", "q")
         assert pod.metadata.name == f"{CLUSTER}-head"
+        assert not api.created and not api.deleted
+
+    def test_a_deleting_appwrapper_is_replaced_once_gone(self, api):
+        name = f"{CLUSTER}-head"
+        api.appwrappers[name] = _appwrapper(name, deleting=True)
+        api.gone_after = 2
+        aw.create_pod_in_appwrapper(NS, _pod_spec(), "ctx", "q")
+        assert not api.deleted  # already being deleted: not deleted again
+        ((_, body),) = api.created
+        assert body["metadata"]["name"] == name
+
+    @pytest.mark.parametrize("phase", ["Failed", "Succeeded"])
+    def test_a_finished_appwrapper_is_replaced(self, api, phase):
+        name = f"{CLUSTER}-head"
+        api.appwrappers[name] = _appwrapper(name, phase=phase)
+        aw.create_pod_in_appwrapper(NS, _pod_spec(), "ctx", "q")
+        assert api.deleted == [name]
+        assert len(api.created) == 1
+
+    def test_replacing_gives_up_if_deletion_never_finishes(self, api, monkeypatch):
+        name = f"{CLUSTER}-head"
+        api.appwrappers[name] = _appwrapper(name, deleting=True)
+        api.gone_after = 10**9
+        clock = iter(range(0, 10**6, 60))
+        monkeypatch.setattr(aw.time, "time", lambda: next(clock))
+        with pytest.raises(kube_config.KubernetesError, match="still being deleted"):
+            aw.create_pod_in_appwrapper(NS, _pod_spec(), "ctx", "q")
+        assert not api.created
 
     def test_other_create_errors_propagate(self, api):
         api._create_status = 403
@@ -286,11 +341,18 @@ class TestTeardown:
         self._seed(api)
         order = []
         terminate = aw._wrap_terminate(
-            lambda *a, **k: order.append(("pods", list(api.deleted)))
+            lambda *a, **k: order.append(sorted(api.deleted))
         )
         terminate(CLUSTER, {})
-        assert sorted(api.deleted) == [f"{CLUSTER}-head", f"{CLUSTER}-worker1"]
-        assert order == [("pods", api.deleted)]
+        both = [f"{CLUSTER}-head", f"{CLUSTER}-worker1"]
+        assert sorted(api.deleted) == both
+        assert order == [both]  # all deleted before SkyPilot's own pod teardown
+
+    def test_terminate_propagates_api_errors(self, api):
+        """A leaked AppWrapper holds quota, so a failed listing fails the down."""
+        api.list_error = 500
+        with pytest.raises(ApiException):
+            aw._wrap_terminate(lambda *a, **k: None)(CLUSTER, {})
 
     def test_worker_only_keeps_the_head(self, api):
         self._seed(api)
@@ -348,16 +410,173 @@ class TestQuery:
         )
         assert self._query({}) == {}
 
+    def test_preempted_cluster_is_left_to_be_marked_gone(self, api):
+        """Otherwise its requeued AppWrapper would start a bare pod later."""
+        preempted = _appwrapper(f"{CLUSTER}-head", phase="Suspended")
+        preempted["status"]["conditions"] = [
+            {"type": "ResourcesDeployed", "status": "False"}
+        ]
+        api.appwrappers[f"{CLUSTER}-head"] = preempted
+        assert self._query({}) == {}
+
+    @pytest.mark.parametrize("status", [429, 500])
+    def test_list_errors_never_fail_the_status(self, api, status):
+        """This runs for every Kubernetes cluster with no live pod."""
+        api.list_error = status
+        upstream = {f"{CLUSTER}-head": (None, "missing")}
+        assert self._query(upstream) == upstream
+
     def test_no_crd_changes_nothing(self, api):
         api.list_error = 404
         assert self._query({}) == {}
 
 
+class TestTransientErrors:
+    @pytest.mark.parametrize("status", [0, 429, 500, 503])
+    def test_a_transient_error_is_a_missed_poll(self, api, status):
+        api.appwrappers["x"] = _appwrapper("x")
+        api.read_errors = [ApiException(status=status)] * 3
+        assert aw._wait_for_pod(NS, "ctx", "x", timeout=3600).metadata.name == "x"
+
+    def test_a_transport_error_is_a_missed_poll(self, api):
+        import urllib3  # pylint: disable=import-outside-toplevel
+
+        api.appwrappers["x"] = _appwrapper("x")
+        api.read_errors = [urllib3.exceptions.ProtocolError("reset")]
+        assert aw._wait_for_pod(NS, "ctx", "x", timeout=3600).metadata.name == "x"
+
+    @pytest.mark.parametrize("status", [401, 403])
+    def test_auth_errors_fail_at_once(self, api, status):
+        api.appwrappers["x"] = _appwrapper("x")
+        api.read_errors = [ApiException(status=status)]
+        with pytest.raises(ApiException):
+            aw._wait_for_pod(NS, "ctx", "x", timeout=3600)
+
+    def test_a_long_outage_fails_the_wait(self, api, monkeypatch):
+        api.appwrappers["x"] = _appwrapper("x")
+        api.read_errors = [ApiException(status=503)] * 10**4
+        clock = iter(range(0, 10**7, 30))
+        monkeypatch.setattr(aw.time, "time", lambda: next(clock))
+        with pytest.raises(
+            kube_config.KubernetesError, match="Lost the Kubernetes API"
+        ):
+            aw._wait_for_pod(NS, "ctx", "x", timeout=-1)
+
+
+class TestNeverDeployed:
+    def test_fresh_appwrapper(self):
+        assert aw.never_deployed(_appwrapper("x", phase="Suspended"))
+        assert aw.never_deployed({"metadata": {"name": "x"}})
+
+    def test_preempted_appwrapper_was_deployed(self):
+        """Kueue preemption returns it to Suspended, but it keeps the condition."""
+        preempted = _appwrapper("x", phase="Suspended")
+        preempted["status"]["conditions"] = [
+            {"type": "ResourcesDeployed", "status": "False"}
+        ]
+        assert not aw.never_deployed(preempted)
+
+    def test_reset_appwrapper_was_deployed(self):
+        reset = _appwrapper("x", phase="Suspended")
+        reset["status"]["resettingCount"] = 1
+        assert not aw.never_deployed(reset)
+
+    @pytest.mark.parametrize(
+        "phase", ["Resuming", "Running", "Resetting", "Suspending", "Failed"]
+    )
+    def test_other_phases(self, phase):
+        assert not aw.never_deployed(_appwrapper("x", phase=phase))
+
+
+class TestCreatePods:
+    def _config(self, count, queue="default-queue", timeout=None):
+        provider = {"queue_admission_timeout": timeout} if timeout else {}
+        return types.SimpleNamespace(
+            count=count, node_config=_pod_spec(queue=queue), provider_config=provider
+        )
+
+    def test_multi_node_is_refused_before_anything_is_created(self, api):
+        create_pods = aw._wrap_create_pods(lambda *a: pytest.fail("launched"))
+        with pytest.raises(aw.AppWrapperUnsupported, match="single-node"):
+            create_pods("r", "c", CLUSTER, self._config(count=2))
+        assert not api.created
+
+    def test_multi_node_without_the_annotation_is_untouched(self, api):
+        create_pods = aw._wrap_create_pods(lambda *a: "record")
+        assert create_pods("r", "c", CLUSTER, self._config(2, queue=None)) == "record"
+
+    def test_the_launchs_resolved_admission_timeout_is_used(self, monkeypatch):
+        """The value SkyPilot resolved with task overrides and workspace scope."""
+        monkeypatch.setattr(
+            aw.skypilot_config,
+            "get_effective_region_config",
+            lambda **_kw: pytest.fail("re-read the global config"),
+        )
+        seen = []
+
+        def orig(*_a):
+            seen.append(aw._admission_timeout("ctx", CLUSTER))
+
+        aw._wrap_create_pods(orig)("r", "c", CLUSTER, self._config(1, timeout=77))
+        assert seen == [77]
+        assert CLUSTER not in aw._admission_timeouts  # dropped after the launch
+
+    def test_admission_timeout_falls_back_to_the_config(self, monkeypatch):
+        seen = {}
+
+        def lookup(**kw):
+            seen.update(kw)
+            return 123
+
+        monkeypatch.setattr(aw.skypilot_config, "get_effective_region_config", lookup)
+        assert aw._admission_timeout("ssh-pool", "other") == 123
+        assert seen["cloud"] == "ssh" and seen["keys"] == ("kueue", "admission_timeout")
+        assert aw._admission_timeout("vela1-gb", "other") == 123
+        assert seen["cloud"] == "kubernetes"
+
+
 def test_hooks_are_installed_where_skypilot_calls_them():
     """sky.provision dispatches through the package's re-exports."""
+    from sky.provision import (
+        ssh as ssh_provision,  # pylint: disable=import-outside-toplevel
+    )
+
     for name in ("terminate_instances", "cleanup_cluster_resources", "query_instances"):
         assert getattr(getattr(kube_provision, name), "_gb_appwrapper", False), name
         assert getattr(kube_instance, name) is getattr(kube_provision, name)
+        if hasattr(ssh_provision, name):
+            assert getattr(ssh_provision, name) is getattr(kube_instance, name), name
+    assert getattr(kube_instance._create_pods, "_gb_appwrapper", False)
     assert getattr(
         kube_instance._create_namespaced_pod_with_retries, "_gb_appwrapper", False
     )
+
+
+class TestThroughSkyPilot:
+    """The installed hooks around SkyPilot's real functions; only I/O is faked."""
+
+    PROVIDER = {"namespace": NS, "context": "vela1-gb"}
+
+    def test_queued_cluster_survives_a_status_refresh(self, api, monkeypatch):
+        monkeypatch.setattr(kube_instance, "list_namespaced_pod", lambda *a: [])
+        name = f"{CLUSTER}-head"
+        api.appwrappers[name] = _appwrapper(name)
+        result = kube_provision.query_instances("c", CLUSTER, self.PROVIDER)
+        assert result[name][0] == status_lib.ClusterStatus.INIT
+
+    def test_down_deletes_a_queued_cluster(self, api, monkeypatch):
+        monkeypatch.setattr(
+            kube_instance.kubernetes_utils, "filter_pods", lambda *a, **k: {}
+        )
+        monkeypatch.setattr(
+            kube_instance, "is_high_availability_cluster_by_kubectl", lambda *a: False
+        )
+        services = []
+        monkeypatch.setattr(
+            kube_instance, "_delete_cluster_services", lambda *a: services.append(a)
+        )
+        name = f"{CLUSTER}-head"
+        api.appwrappers[name] = _appwrapper(name)
+        kube_provision.terminate_instances(CLUSTER, self.PROVIDER)
+        assert api.deleted == [name]
+        assert services == [(CLUSTER, NS, "vela1-gb")]
